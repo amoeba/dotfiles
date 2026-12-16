@@ -90,7 +90,46 @@ alias rstudio="open -na Rstudio"
 alias gc="git commit"
 alias gs="git status"
 alias gap="git add -p"
-alias pr="gh pr checkout"
+function pr --description "Check out a PR, or jump to the worktree that already has it" --wraps "gh pr checkout"
+    if test (count $argv) -eq 0
+        set -l selected (gh pr list --json number,title,headRefName,author \
+            --jq '.[] | "\(.number)\t\(.title) [\(.author.login):\(.headRefName)]"' | fzf --delimiter \t)
+        test -n "$selected"; or return 1
+        set argv (string split -m1 \t -- "$selected")[1]
+    end
+
+    set -l info (gh pr view $argv[1] --json headRefName,headRefOid --jq '.headRefName, .headRefOid' 2>/dev/null)
+    set -l branch $info[1]
+    set -l remote_oid $info[2]
+    if test -n "$branch"
+        set -l tree (git worktree list --porcelain | awk -v ref="branch refs/heads/$branch" '
+            /^worktree / { path = substr($0, 10) }
+            $0 == ref    { print path; exit }
+        ')
+        if test -n "$tree"
+            set -l here (git rev-parse --show-toplevel 2>/dev/null)
+            if test (realpath "$tree") != (realpath "$here")
+                echo "pr: '$branch' is checked out in worktree $tree" >&2
+                pushd $tree
+                set -l local_oid (git rev-parse "refs/heads/$branch")
+                if test "$local_oid" = "$remote_oid"
+                    echo "pr: local branch is in sync with GitHub ("(string sub -l 8 $remote_oid)")" >&2
+                else if not git cat-file -e "$remote_oid^{commit}" 2>/dev/null
+                    echo "pr: GitHub has commits you haven't fetched; run 'gh pr checkout $argv[1]' to update" >&2
+                else if git merge-base --is-ancestor $local_oid $remote_oid
+                    echo "pr: local branch is behind GitHub; run 'gh pr checkout $argv[1]' to update" >&2
+                else if git merge-base --is-ancestor $remote_oid $local_oid
+                    echo "pr: local branch is ahead of GitHub (unpushed commits)" >&2
+                else
+                    echo "pr: local branch has diverged from GitHub" >&2
+                end
+                return
+            end
+        end
+    end
+
+    gh pr checkout $argv
+end
 
 # arrow
 set -gx ARROW_HOME "$HOME/builds/arrow-$(arch)"
