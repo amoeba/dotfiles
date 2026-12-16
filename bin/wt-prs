@@ -3,7 +3,6 @@ import fcntl
 import hashlib
 import json
 import os
-import re
 import signal
 import subprocess
 import sys
@@ -16,17 +15,12 @@ RECHECK_SECONDS = 3600
 PRUNE_SECONDS = 30 * 86400
 CACHE_DIR = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "wt-prs"
 
-PR_FIELDS = """
-    number title state isDraft updatedAt headRefName headRefOid
-    headRepository { nameWithOwner }
-    baseRepository { nameWithOwner }
-"""
+PR_FIELDS = "number title state isDraft updatedAt headRefName"
 
 PAGE_QUERY = f"""
 query($owner: String!, $name: String!) {{
   repository(owner: $owner, name: $name) {{
     nameWithOwner
-    defaultBranchRef {{ name }}
     pullRequests(first: {PAGE_SIZE}, orderBy: {{field: UPDATED_AT, direction: DESC}}) {{
       pageInfo {{ hasNextPage }}
       nodes {{ {PR_FIELDS} }}
@@ -34,8 +28,6 @@ query($owner: String!, $name: String!) {{
   }}
 }}
 """
-
-GITHUB_URL = re.compile(r"github\.com(?::\d+)?[:/]+([^/]+/[^/]+?)(?:\.git)?/?$")
 
 
 def git(*args):
@@ -55,8 +47,6 @@ def worktrees():
             cur = {}
         elif line.startswith("worktree "):
             cur["path"] = line[len("worktree "):]
-        elif line.startswith("HEAD "):
-            cur["head"] = line[len("HEAD "):]
         elif line.startswith("branch "):
             cur["branch"] = line[len("branch "):].removeprefix("refs/heads/")
         elif line == "bare":
@@ -64,63 +54,11 @@ def worktrees():
     return trees
 
 
-def key_for(tree):
-    return tree.get("branch") or "@" + tree["path"]
-
-
-# TODO(amoeba): Review this code and comment or refactor
-def identity(tree, base, default_branch):
-    ident = {"oids": {tree["head"]}}
-    branch = tree.get("branch")
-    if not branch:
-        return ident
-    merge = git("config", f"branch.{branch}.merge") or ""
-    remote = git("config", f"branch.{branch}.remote")
-    remote_repo = None
-    if remote and remote != ".":
-        url = git("remote", "get-url", remote) or remote
-        if m := GITHUB_URL.search(url):
-            remote_repo = m[1]
-    if m := re.fullmatch(r"refs/pull/(\d+)/head", merge):
-        if remote_repo and remote_repo.lower() == base.lower():
-            ident["number"] = int(m[1])
-    elif remote_repo and merge.startswith("refs/heads/"):
-        ref = merge.removeprefix("refs/heads/")
-        if not (remote_repo.lower() == base.lower() and ref == default_branch):
-            ident["repo"] = remote_repo
-            ident["ref"] = ref
-    if "number" in ident or "repo" in ident:
-        upstream = git("rev-parse", "--verify", "-q", f"refs/heads/{branch}@{{upstream}}")
-        if upstream:
-            ident["oids"].add(upstream)
-    return ident
-
-
-def signature(ident):
-    return [sorted(ident["oids"]), ident.get("number"), ident.get("repo"), ident.get("ref")]
-
-
-EXACT, BY_OID, NO_MATCH = 2, 1, 0
-
-
-def match_strength(pr, ident):
-    if "number" in ident:
-        return EXACT if pr["number"] == ident["number"] else NO_MATCH
-    head_repo = ((pr.get("headRepository") or {}).get("nameWithOwner") or "").lower()
-    if "repo" in ident and head_repo == ident["repo"].lower() and pr["headRefName"] == ident["ref"]:
-        return EXACT
-    return BY_OID if pr["headRefOid"] in ident["oids"] else NO_MATCH
-
-
-def candidates_for(prs, ident):
-    return [p for p in prs if p and match_strength(p, ident)]
-
-
-def best(prs, ident):
-    candidates = candidates_for(prs, ident)
-    if not candidates:
+def best(prs):
+    prs = [p for p in prs if p]
+    if not prs:
         return None
-    return max(candidates, key=lambda p: (match_strength(p, ident), p["state"] == "OPEN", p["updatedAt"]))
+    return max(prs, key=lambda p: (p["state"] == "OPEN", p["updatedAt"]))
 
 
 def graphql(query, **fields):
@@ -138,45 +76,20 @@ def graphql(query, **fields):
     return data, errors
 
 
-def collect_prs(node):
-    if isinstance(node, dict):
-        if "headRefOid" in node:
-            yield node
-        else:
-            for v in node.values():
-                yield from collect_prs(v)
-    elif isinstance(node, list):
-        for v in node:
-            yield from collect_prs(v)
+def error_messages(errors):
+    return [e.get("message", "unknown GraphQL error") for e in errors]
 
 
-def truncated(node):
-    if isinstance(node, dict):
-        return node.get("hasNextPage") is True or any(truncated(v) for v in node.values())
-    if isinstance(node, list):
-        return any(truncated(v) for v in node)
-    return False
-
-
-# TODO(amoeba): Review this code and comment or refactor
 def gap_query(base, gaps):
     q = json.dumps
     owner, name = base.split("/", 1)
     in_base = f"repository(owner: {q(owner)}, name: {q(name)})"
-    assoc = f"associatedPullRequests(first: {PAGE_SIZE}) {{ pageInfo {{ hasNextPage }} nodes {{ {PR_FIELDS} }} }}"
+    order = "orderBy: {field: UPDATED_AT, direction: DESC}"
     parts = []
-    for i, (_, ident, _, _) in enumerate(gaps):
-        if "number" in ident:
-            parts.append(f"g{i}_n: {in_base} {{ pullRequest(number: {ident['number']}) {{ {PR_FIELDS} }} }}")
-            continue
-        if "repo" in ident:
-            parts.append(
-                f"g{i}_r: {in_base} {{ pullRequests(headRefName: {q(ident['ref'])}, first: {PAGE_SIZE}, "
-                f"orderBy: {{field: UPDATED_AT, direction: DESC}}) "
-                f"{{ pageInfo {{ hasNextPage }} nodes {{ {PR_FIELDS} }} }} }}"
-            )
-        for j, oid in enumerate(sorted(ident["oids"])):
-            parts.append(f"g{i}_c{j}: {in_base} {{ object(oid: {q(oid)}) {{ ... on Commit {{ {assoc} }} }} }}")
+    for i, (branch, _, _) in enumerate(gaps):
+        head = f"headRefName: {q(branch)}"
+        parts.append(f"g{i}_open: {in_base} {{ pullRequests({head}, states: [OPEN], first: 1, {order}) {{ nodes {{ {PR_FIELDS} }} }} }}")
+        parts.append(f"g{i}_any: {in_base} {{ pullRequests({head}, first: 1, {order}) {{ nodes {{ {PR_FIELDS} }} }} }}")
     return "query {\n" + "\n".join(parts) + "\n}"
 
 
@@ -184,32 +97,20 @@ def gap_query(base, gaps):
 def fill_gaps(base, gaps, now):
     data, errors = graphql(gap_query(base, gaps))
     failures = []
-    for i, (entry, ident, sig, page_candidates) in enumerate(gaps):
+    for i, (_, entry, page_matches) in enumerate(gaps):
         prefix = f"g{i}_"
-        failed = [
-            e for e in errors
-            if str((e.get("path") or [""])[0]).startswith(prefix) and e.get("type") != "NOT_FOUND"
-        ]
+        failed = [e for e in errors if str((e.get("path") or [""])[0]).startswith(prefix)]
         if failed:
-            failures += [e.get("message", "unknown GraphQL error") for e in failed]
+            failures += error_messages(failed)
             continue
         found = [
             pr
             for alias, value in data.items()
-            if alias.startswith(prefix)
-            for pr in collect_prs(value)
-            if (pr.get("baseRepository") or {}).get("nameWithOwner", "").lower() == base.lower()
+            if alias.startswith(prefix) and value
+            for pr in value["pullRequests"]["nodes"]
         ]
-        pr = best(found + page_candidates, ident)
-        settled = pr and ("number" in ident or (pr["state"] == "OPEN" and match_strength(pr, ident) == EXACT))
-        entry.update(pr=pr, sig=sig)
-        if settled or not any(truncated(value) for alias, value in data.items() if alias.startswith(prefix)):
-            entry["checked_at"] = now
-        else:
-            entry.pop("checked_at", None)
-            failures.append(f"more than {PAGE_SIZE} PRs associated with {ident.get('ref') or sorted(ident['oids'])}; result may be wrong")
-    unattributed = [e for e in errors if not str((e.get("path") or [""])[0]).startswith("g")]
-    failures += [e.get("message", "unknown GraphQL error") for e in unattributed]
+        entry.update(pr=best(found + page_matches), checked_at=now)
+    failures += error_messages(e for e in errors if not str((e.get("path") or [""])[0]).startswith("g"))
     return failures
 
 
@@ -218,10 +119,9 @@ def refresh(cache, trees):
     now = time.time()
     data, errors = graphql(PAGE_QUERY, owner="{owner}", name="{repo}")
     if errors or not data.get("repository"):
-        raise RuntimeError("; ".join(e.get("message", "unknown GraphQL error") for e in errors) or "repository not found")
+        raise RuntimeError("; ".join(error_messages(errors)) or "repository not found")
     repo = data["repository"]
     base = repo["nameWithOwner"]
-    default_branch = (repo.get("defaultBranchRef") or {}).get("name")
     page = repo["pullRequests"]["nodes"]
     complete = not repo["pullRequests"]["pageInfo"]["hasNextPage"]
     if cache.get("base", base).lower() != base.lower():
@@ -229,24 +129,20 @@ def refresh(cache, trees):
     entries = cache.setdefault("entries", {})
     gaps = []
     for tree in trees:
-        ident = identity(tree, base, default_branch)
-        sig = signature(ident)
-        entry = entries.setdefault(key_for(tree), {})
+        branch = tree.get("branch")
+        if not branch:
+            continue
+        entry = entries.setdefault(branch, {})
         entry["last_seen"] = now
-        page_candidates = candidates_for(page, ident)
-        pr = best(page_candidates, ident)
-        exact_possible = "number" in ident or "repo" in ident
-        settled = pr and (
-            "number" in ident
-            or (pr["state"] == "OPEN" and (match_strength(pr, ident) == EXACT or not exact_possible))
-        )
-        if complete or settled:
-            entry.update(pr=pr, sig=sig, checked_at=now)
-        elif entry.get("sig") != sig or now - entry.get("checked_at", 0) > RECHECK_SECONDS:
-            gaps.append((entry, ident, sig, page_candidates))
+        page_matches = [p for p in page if p and p["headRefName"] == branch]
+        pr = best(page_matches)
+        if complete or (pr and pr["state"] == "OPEN"):
+            entry.update(pr=pr, checked_at=now)
+        elif now - entry.get("checked_at", 0) > RECHECK_SECONDS:
+            gaps.append((branch, entry, page_matches))
         elif pr:
-            by_number = {p["number"]: p for p in [entry.get("pr"), *page_candidates] if p}
-            entry["pr"] = best(list(by_number.values()), ident)
+            by_number = {p["number"]: p for p in [entry.get("pr"), *page_matches] if p}
+            entry["pr"] = best(by_number.values())
     failures = fill_gaps(base, gaps, now) if gaps else []
     cache["base"] = base
     cache["fetched_at"] = now
@@ -306,11 +202,9 @@ def render(trees, cache):
     entries = cache.get("entries", {})
     lines = []
     for tree in trees:
-        label = f"[{tree['branch']}]" if tree.get("branch") else "[detached]"
-        entry = entries.get(key_for(tree)) or {}
-        pr = entry.get("pr")
-        if not tree.get("branch") and (entry.get("sig") or [[]])[0] != [tree["head"]]:
-            pr = None
+        branch = tree.get("branch")
+        label = f"[{branch}]" if branch else "[detached]"
+        pr = (entries.get(branch) or {}).get("pr") if branch else None
         lines.append(f"{tree['path']}\t{label}\t{format_pr(pr) if pr else ''}")
     return "".join(line + "\n" for line in lines)
 
