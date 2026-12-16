@@ -1,0 +1,378 @@
+#!/usr/bin/env python3
+import fcntl
+import hashlib
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+PAGE_SIZE = 100
+FRESH_SECONDS = 30
+RECHECK_SECONDS = 3600
+PRUNE_SECONDS = 30 * 86400
+CACHE_DIR = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "wt-prs"
+
+PR_FIELDS = """
+    number title state isDraft updatedAt headRefName headRefOid
+    headRepository { nameWithOwner }
+    baseRepository { nameWithOwner }
+"""
+
+PAGE_QUERY = f"""
+query($owner: String!, $name: String!) {{
+  repository(owner: $owner, name: $name) {{
+    nameWithOwner
+    defaultBranchRef {{ name }}
+    pullRequests(first: {PAGE_SIZE}, orderBy: {{field: UPDATED_AT, direction: DESC}}) {{
+      pageInfo {{ hasNextPage }}
+      nodes {{ {PR_FIELDS} }}
+    }}
+  }}
+}}
+"""
+
+GITHUB_URL = re.compile(r"github\.com(?::\d+)?[:/]+([^/]+/[^/]+?)(?:\.git)?/?$")
+
+
+def git(*args):
+    r = subprocess.run(["git", *args], capture_output=True, text=True)
+    return r.stdout.strip() if r.returncode == 0 else None
+
+
+def worktrees():
+    out = git("worktree", "list", "--porcelain")
+    if out is None:
+        sys.exit("wt-prs: not in a git repository")
+    trees, cur = [], {}
+    for line in out.splitlines() + [""]:
+        if not line:
+            if cur.get("path") and not cur.get("bare"):
+                trees.append(cur)
+            cur = {}
+        elif line.startswith("worktree "):
+            cur["path"] = line[len("worktree "):]
+        elif line.startswith("HEAD "):
+            cur["head"] = line[len("HEAD "):]
+        elif line.startswith("branch "):
+            cur["branch"] = line[len("branch "):].removeprefix("refs/heads/")
+        elif line == "bare":
+            cur["bare"] = True
+    return trees
+
+
+def key_for(tree):
+    return tree.get("branch") or "@" + tree["path"]
+
+
+# TODO(amoeba): Review this code and comment or refactor
+def identity(tree, base, default_branch):
+    ident = {"oids": {tree["head"]}}
+    branch = tree.get("branch")
+    if not branch:
+        return ident
+    merge = git("config", f"branch.{branch}.merge") or ""
+    remote = git("config", f"branch.{branch}.remote")
+    remote_repo = None
+    if remote and remote != ".":
+        url = git("remote", "get-url", remote) or remote
+        if m := GITHUB_URL.search(url):
+            remote_repo = m[1]
+    if m := re.fullmatch(r"refs/pull/(\d+)/head", merge):
+        if remote_repo and remote_repo.lower() == base.lower():
+            ident["number"] = int(m[1])
+    elif remote_repo and merge.startswith("refs/heads/"):
+        ref = merge.removeprefix("refs/heads/")
+        if not (remote_repo.lower() == base.lower() and ref == default_branch):
+            ident["repo"] = remote_repo
+            ident["ref"] = ref
+    if "number" in ident or "repo" in ident:
+        upstream = git("rev-parse", "--verify", "-q", f"refs/heads/{branch}@{{upstream}}")
+        if upstream:
+            ident["oids"].add(upstream)
+    return ident
+
+
+def signature(ident):
+    return [sorted(ident["oids"]), ident.get("number"), ident.get("repo"), ident.get("ref")]
+
+
+EXACT, BY_OID, NO_MATCH = 2, 1, 0
+
+
+def match_strength(pr, ident):
+    if "number" in ident:
+        return EXACT if pr["number"] == ident["number"] else NO_MATCH
+    head_repo = ((pr.get("headRepository") or {}).get("nameWithOwner") or "").lower()
+    if "repo" in ident and head_repo == ident["repo"].lower() and pr["headRefName"] == ident["ref"]:
+        return EXACT
+    return BY_OID if pr["headRefOid"] in ident["oids"] else NO_MATCH
+
+
+def candidates_for(prs, ident):
+    return [p for p in prs if p and match_strength(p, ident)]
+
+
+def best(prs, ident):
+    candidates = candidates_for(prs, ident)
+    if not candidates:
+        return None
+    return max(candidates, key=lambda p: (match_strength(p, ident), p["state"] == "OPEN", p["updatedAt"]))
+
+
+def graphql(query, **fields):
+    args = ["gh", "api", "graphql", "-f", f"query={query}"]
+    for k, v in fields.items():
+        args += ["-F", f"{k}={v}"]
+    r = subprocess.run(args, capture_output=True, text=True)
+    try:
+        body = json.loads(r.stdout)
+    except json.JSONDecodeError:
+        body = {}
+    data, errors = body.get("data"), body.get("errors") or []
+    if data is None or (r.returncode != 0 and not errors):
+        raise RuntimeError(r.stderr.strip() or r.stdout.strip() or "gh api graphql failed")
+    return data, errors
+
+
+def collect_prs(node):
+    if isinstance(node, dict):
+        if "headRefOid" in node:
+            yield node
+        else:
+            for v in node.values():
+                yield from collect_prs(v)
+    elif isinstance(node, list):
+        for v in node:
+            yield from collect_prs(v)
+
+
+def truncated(node):
+    if isinstance(node, dict):
+        return node.get("hasNextPage") is True or any(truncated(v) for v in node.values())
+    if isinstance(node, list):
+        return any(truncated(v) for v in node)
+    return False
+
+
+# TODO(amoeba): Review this code and comment or refactor
+def gap_query(base, gaps):
+    q = json.dumps
+    owner, name = base.split("/", 1)
+    in_base = f"repository(owner: {q(owner)}, name: {q(name)})"
+    assoc = f"associatedPullRequests(first: {PAGE_SIZE}) {{ pageInfo {{ hasNextPage }} nodes {{ {PR_FIELDS} }} }}"
+    parts = []
+    for i, (_, ident, _, _) in enumerate(gaps):
+        if "number" in ident:
+            parts.append(f"g{i}_n: {in_base} {{ pullRequest(number: {ident['number']}) {{ {PR_FIELDS} }} }}")
+            continue
+        if "repo" in ident:
+            parts.append(
+                f"g{i}_r: {in_base} {{ pullRequests(headRefName: {q(ident['ref'])}, first: {PAGE_SIZE}, "
+                f"orderBy: {{field: UPDATED_AT, direction: DESC}}) "
+                f"{{ pageInfo {{ hasNextPage }} nodes {{ {PR_FIELDS} }} }} }}"
+            )
+        for j, oid in enumerate(sorted(ident["oids"])):
+            parts.append(f"g{i}_c{j}: {in_base} {{ object(oid: {q(oid)}) {{ ... on Commit {{ {assoc} }} }} }}")
+    return "query {\n" + "\n".join(parts) + "\n}"
+
+
+# TODO(amoeba): Review this code and comment or refactor
+def fill_gaps(base, gaps, now):
+    data, errors = graphql(gap_query(base, gaps))
+    failures = []
+    for i, (entry, ident, sig, page_candidates) in enumerate(gaps):
+        prefix = f"g{i}_"
+        failed = [
+            e for e in errors
+            if str((e.get("path") or [""])[0]).startswith(prefix) and e.get("type") != "NOT_FOUND"
+        ]
+        if failed:
+            failures += [e.get("message", "unknown GraphQL error") for e in failed]
+            continue
+        found = [
+            pr
+            for alias, value in data.items()
+            if alias.startswith(prefix)
+            for pr in collect_prs(value)
+            if (pr.get("baseRepository") or {}).get("nameWithOwner", "").lower() == base.lower()
+        ]
+        pr = best(found + page_candidates, ident)
+        settled = pr and ("number" in ident or (pr["state"] == "OPEN" and match_strength(pr, ident) == EXACT))
+        entry.update(pr=pr, sig=sig)
+        if settled or not any(truncated(value) for alias, value in data.items() if alias.startswith(prefix)):
+            entry["checked_at"] = now
+        else:
+            entry.pop("checked_at", None)
+            failures.append(f"more than {PAGE_SIZE} PRs associated with {ident.get('ref') or sorted(ident['oids'])}; result may be wrong")
+    unattributed = [e for e in errors if not str((e.get("path") or [""])[0]).startswith("g")]
+    failures += [e.get("message", "unknown GraphQL error") for e in unattributed]
+    return failures
+
+
+# TODO(amoeba): Review this code and comment or refactor
+def refresh(cache, trees):
+    now = time.time()
+    data, errors = graphql(PAGE_QUERY, owner="{owner}", name="{repo}")
+    if errors or not data.get("repository"):
+        raise RuntimeError("; ".join(e.get("message", "unknown GraphQL error") for e in errors) or "repository not found")
+    repo = data["repository"]
+    base = repo["nameWithOwner"]
+    default_branch = (repo.get("defaultBranchRef") or {}).get("name")
+    page = repo["pullRequests"]["nodes"]
+    complete = not repo["pullRequests"]["pageInfo"]["hasNextPage"]
+    if cache.get("base", base).lower() != base.lower():
+        cache["entries"] = {}
+    entries = cache.setdefault("entries", {})
+    gaps = []
+    for tree in trees:
+        ident = identity(tree, base, default_branch)
+        sig = signature(ident)
+        entry = entries.setdefault(key_for(tree), {})
+        entry["last_seen"] = now
+        page_candidates = candidates_for(page, ident)
+        pr = best(page_candidates, ident)
+        exact_possible = "number" in ident or "repo" in ident
+        settled = pr and (
+            "number" in ident
+            or (pr["state"] == "OPEN" and (match_strength(pr, ident) == EXACT or not exact_possible))
+        )
+        if complete or settled:
+            entry.update(pr=pr, sig=sig, checked_at=now)
+        elif entry.get("sig") != sig or now - entry.get("checked_at", 0) > RECHECK_SECONDS:
+            gaps.append((entry, ident, sig, page_candidates))
+        elif pr:
+            by_number = {p["number"]: p for p in [entry.get("pr"), *page_candidates] if p}
+            entry["pr"] = best(list(by_number.values()), ident)
+    failures = fill_gaps(base, gaps, now) if gaps else []
+    cache["base"] = base
+    cache["fetched_at"] = now
+    if failures:
+        raise RuntimeError("; ".join(failures))
+
+
+def prune(cache):
+    now = time.time()
+    entries = cache.get("entries", {})
+    for key in [k for k, e in entries.items() if now - e.get("last_seen", 0) > PRUNE_SECONDS]:
+        del entries[key]
+    for path in CACHE_DIR.glob("*.json"):
+        try:
+            if now - path.stat().st_mtime > PRUNE_SECONDS:
+                path.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def cache_path():
+    common = git("rev-parse", "--path-format=absolute", "--git-common-dir")
+    if common is None:
+        sys.exit("wt-prs: not in a git repository")
+    digest = hashlib.sha1(os.path.realpath(common).encode()).hexdigest()[:16]
+    return CACHE_DIR / f"{digest}.json", common
+
+
+def load(path, common):
+    try:
+        cache = json.loads(path.read_text())
+        if cache.get("git_dir") == common:
+            return cache
+    except (FileNotFoundError, json.JSONDecodeError):
+        pass
+    return {"git_dir": common, "entries": {}}
+
+
+def save(path, cache):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(cache))
+    tmp.replace(path)
+
+
+STATE_COLORS = {"OPEN": "32", "MERGED": "35", "CLOSED": "31"}
+
+
+def format_pr(pr):
+    state = pr["state"]
+    color = "90" if pr["isDraft"] and state == "OPEN" else STATE_COLORS.get(state, "0")
+    label = "draft" if pr["isDraft"] and state == "OPEN" else state.lower()
+    return f"\033[{color}m#{pr['number']} {label}\033[0m {pr['title']}"
+
+
+def render(trees, cache):
+    entries = cache.get("entries", {})
+    lines = []
+    for tree in trees:
+        label = f"[{tree['branch']}]" if tree.get("branch") else "[detached]"
+        entry = entries.get(key_for(tree)) or {}
+        pr = entry.get("pr")
+        if not tree.get("branch") and (entry.get("sig") or [[]])[0] != [tree["head"]]:
+            pr = None
+        lines.append(f"{tree['path']}\t{label}\t{format_pr(pr) if pr else ''}")
+    return "".join(line + "\n" for line in lines)
+
+
+# TODO(amoeba): Review this code and comment or refactor
+def do_refresh(trees):
+    path, common = cache_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path.with_suffix(".lock"), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        cache = load(path, common)
+        if time.time() - cache.get("fetched_at", 0) >= FRESH_SECONDS:
+            try:
+                refresh(cache, trees)
+                cache.pop("error", None)
+            except Exception as e:
+                cache["error"] = str(e)
+            prune(cache)
+            save(path, cache)
+    return render(trees, cache)
+
+
+# TODO(amoeba): Review this code and comment or refactor
+def cmd_refresh():
+    trees = worktrees()
+    r, w = os.pipe()
+    if os.fork() == 0:
+        os.close(r)
+        os.setsid()
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        signal.signal(signal.SIGPIPE, signal.SIG_IGN)
+        try:
+            out = do_refresh(trees)
+        except Exception:
+            out = render(trees, {})
+        try:
+            with os.fdopen(w, "w") as f:
+                f.write(out)
+        except OSError:
+            pass
+        os._exit(0)
+    os.close(w)
+    with os.fdopen(r) as f:
+        sys.stdout.write(f.read())
+
+
+def cmd_list():
+    trees = worktrees()
+    path, common = cache_path()
+    sys.stdout.write(render(trees, load(path, common)))
+
+
+def cmd_error():
+    path, common = cache_path()
+    error = load(path, common).get("error")
+    if error:
+        print(error)
+
+
+COMMANDS = {"list": cmd_list, "refresh": cmd_refresh, "error": cmd_error}
+
+if __name__ == "__main__":
+    if len(sys.argv) != 2 or sys.argv[1] not in COMMANDS:
+        sys.exit(f"usage: wt-prs {{{'|'.join(COMMANDS)}}}")
+    COMMANDS[sys.argv[1]]()
