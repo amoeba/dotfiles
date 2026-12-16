@@ -130,6 +130,7 @@ function pr --description "Check out a PR, or jump to the worktree that already 
 
     gh pr checkout $argv
 end
+alias sk="skepsis"
 
 # arrow
 set -gx ARROW_HOME "$HOME/builds/arrow-$(arch)"
