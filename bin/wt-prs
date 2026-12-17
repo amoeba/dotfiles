@@ -39,14 +39,21 @@ def worktrees():
     out = git("worktree", "list", "--porcelain")
     if out is None:
         sys.exit("wt-prs: not in a git repository")
-    trees, cur = [], {}
+    trees, cur, first = [], {}, True
     for line in out.splitlines() + [""]:
         if not line:
-            if cur.get("path") and not cur.get("bare"):
-                trees.append(cur)
+            if cur.get("path"):
+                cur["main"] = first
+                first = False
+                if not cur.get("bare"):
+                    trees.append(cur)
             cur = {}
         elif line.startswith("worktree "):
             cur["path"] = line[len("worktree "):]
+        elif line.startswith("HEAD "):
+            cur["head"] = line[len("HEAD "):]
+        elif line == "locked" or line.startswith("locked "):
+            cur["locked"] = True
         elif line.startswith("branch "):
             cur["branch"] = line[len("branch "):].removeprefix("refs/heads/")
         elif line == "bare":
@@ -264,9 +271,223 @@ def cmd_error():
         print(error)
 
 
+PR_QUERY_PAGE = 100
+IN_PROGRESS = {
+    "rebase-merge": "rebase",
+    "rebase-apply": "rebase",
+    "MERGE_HEAD": "merge",
+    "CHERRY_PICK_HEAD": "cherry-pick",
+    "REVERT_HEAD": "revert",
+    "BISECT_LOG": "bisect",
+}
+
+
+# TODO(amoeba): Review this code and comment or refactor
+def pr_lookup(branches):
+    if not branches:
+        return {}, {}
+    q = json.dumps
+    parts = [
+        f"b{i}: pullRequests(headRefName: {q(b)}, states: [OPEN, MERGED], first: {PR_QUERY_PAGE}) "
+        f"{{ nodes {{ number state headRefOid }} }}"
+        for i, b in enumerate(branches)
+    ]
+    query = (
+        "query($owner: String!, $name: String!) {\n"
+        "  repository(owner: $owner, name: $name) {\n    "
+        + "\n    ".join(parts)
+        + "\n  }\n}"
+    )
+    data, errors = graphql(query, owner="{owner}", name="{repo}")
+    if errors or not data.get("repository"):
+        raise RuntimeError("; ".join(error_messages(errors)) or "repository not found")
+    repo = data["repository"]
+    merged, open_prs = {}, {}
+    for i, b in enumerate(branches):
+        nodes = [pr for pr in (repo.get(f"b{i}") or {}).get("nodes", []) if pr]
+        merged[b] = {pr["headRefOid"]: pr["number"] for pr in nodes if pr["state"] == "MERGED"}
+        open_prs[b] = [pr["number"] for pr in nodes if pr["state"] == "OPEN"]
+    return merged, open_prs
+
+
+def same_path(a, b):
+    return bool(a and b) and os.path.realpath(a) == os.path.realpath(b)
+
+
+def stashed_branches():
+    out = git("stash", "list", "--format=%gs") or ""
+    branches = set()
+    for line in out.splitlines():
+        for prefix in ("WIP on ", "On "):
+            if line.startswith(prefix) and ":" in line:
+                branches.add(line[len(prefix):].split(":", 1)[0])
+    return branches
+
+
+# TODO(amoeba): Review this code and comment or refactor
+def unsafe_reasons(tree, merged, stashes):
+    path, branch, head = tree["path"], tree.get("branch"), tree.get("head")
+    if not os.path.isdir(path):
+        return ["directory is missing"], None
+    reasons = []
+    if tree.get("locked"):
+        reasons.append("worktree is locked")
+    for name, op in IN_PROGRESS.items():
+        marker = git("-C", path, "rev-parse", "--path-format=absolute", "--git-path", name)
+        if marker and os.path.exists(marker):
+            reasons.append(f"{op} in progress")
+            break
+    status = git("-C", path, "status", "--porcelain")
+    if status is None:
+        reasons.append("git status failed")
+    else:
+        lines = status.splitlines()
+        if any(not l.startswith("??") for l in lines):
+            reasons.append("uncommitted changes")
+        if any(l.startswith("??") for l in lines):
+            reasons.append("untracked files")
+    if not branch:
+        if not git("branch", "-r", "--contains", head):
+            reasons.append("detached HEAD is not on any remote branch")
+        return reasons, "commit is on a remote branch"
+    if branch in stashes:
+        reasons.append("has stash entries")
+    pr = merged.get(branch, {}).get(head)
+    if pr:
+        return reasons, f"PR #{pr} merged"
+    upstream = git("rev-parse", "--verify", "-q", f"{branch}@{{upstream}}")
+    if not upstream:
+        if git("config", f"branch.{branch}.merge"):
+            reasons.append("no merged PR at this commit and upstream branch is gone")
+        else:
+            reasons.append("no merged PR at this commit and no upstream branch")
+    elif upstream != head:
+        counts = (git("rev-list", "--left-right", "--count", f"{head}...{upstream}") or "? ?").split()
+        reasons.append(f"out of sync with upstream ({counts[0]} ahead, {counts[1]} behind)")
+    else:
+        return reasons, "in sync with upstream"
+    return reasons, None
+
+
+# TODO(amoeba): Review this code and comment or refactor
+def cmd_clean(args):
+    force = dry_run = False
+    for arg in args:
+        if arg in ("-f", "--force"):
+            force = True
+        elif arg in ("-n", "--dry-run"):
+            dry_run = True
+        else:
+            sys.exit(f"wt-prs clean: unknown argument {arg!r}\nusage: wt-prs clean [-f|--force] [-n|--dry-run]")
+
+    if subprocess.run(["git", "fetch", "--all", "--prune", "--quiet"]).returncode != 0:
+        if not force:
+            print("wt clean: git fetch failed; not cleaning against stale remote state", file=sys.stderr)
+            return 1
+        print("wt clean: git fetch failed; remote state may be stale", file=sys.stderr)
+    if not dry_run:
+        git("worktree", "prune")
+
+    here = git("rev-parse", "--show-toplevel")
+    trees = [t for t in worktrees() if not t.get("main")]
+    if not trees:
+        print("wt clean: no other worktrees.", file=sys.stderr)
+        return 0
+
+    branches = sorted({t["branch"] for t in trees if t.get("branch")})
+    try:
+        merged, open_prs = pr_lookup(branches)
+        lookup_ok = True
+    except Exception as e:
+        print(f"wt clean: could not look up PRs ({e}); skipping all branch worktrees", file=sys.stderr)
+        merged, open_prs, lookup_ok = {}, {}, False
+    stashes = stashed_branches()
+
+    plan = []
+    for tree in trees:
+        path, branch = tree["path"], tree.get("branch")
+        label = f"{path} [{branch or 'detached'}]"
+        if same_path(path, here):
+            print(f"skipped {label}: you are in this worktree")
+            continue
+        if branch and not lookup_ok:
+            print(f"skipped {label}: could not check for an open PR")
+            continue
+        merge = git("config", f"branch.{branch}.merge") if branch else None
+        if merge and merge != f"refs/heads/{branch}":
+            print(f"skipped {label}: upstream {merge} does not match the branch name, so its PR can't be checked")
+            continue
+        if branch and open_prs.get(branch):
+            numbers = ", ".join(f"#{n}" for n in open_prs[branch])
+            print(f"skipped {label}: PR {numbers} is not merged")
+            continue
+        reasons, why_safe = unsafe_reasons(tree, merged, stashes)
+        if reasons and not force:
+            print(f"skipped {label}: " + "; ".join(reasons))
+            continue
+        note = f"forced: {'; '.join(reasons)}" if reasons else why_safe
+        plan.append((tree, label, note))
+
+    if not plan:
+        print("wt clean: nothing to remove.")
+        return 0
+    print("\nWill remove these worktrees" + (" and delete their local branches:" if any(t.get("branch") for t, _, _ in plan) else ":"))
+    for _, label, note in plan:
+        print(f"  {label} ({note})")
+    if dry_run:
+        return 0
+    if not sys.stdin.isatty():
+        print("wt clean: not a terminal, so not asking; nothing removed.", file=sys.stderr)
+        return 1
+    try:
+        answer = input(f"Remove {len(plan)} worktree{'s' if len(plan) != 1 else ''}? [y/N] ")
+    except (EOFError, KeyboardInterrupt):
+        print()
+        answer = ""
+    if answer.strip().lower() not in ("y", "yes"):
+        print("wt clean: nothing removed.")
+        return 0
+
+    stashes = stashed_branches()
+    failed = False
+    for tree, label, note in plan:
+        path, branch = tree["path"], tree.get("branch")
+        if os.path.isdir(path) and git("-C", path, "rev-parse", "HEAD") != tree["head"]:
+            print(f"skipped {label}: HEAD changed while waiting")
+            continue
+        if os.path.isdir(path) and git("-C", path, "symbolic-ref", "-q", "--short", "HEAD") != branch:
+            print(f"skipped {label}: branch changed while waiting")
+            continue
+        if not force:
+            reasons, _ = unsafe_reasons(tree, merged, stashes)
+            if reasons:
+                print(f"skipped {label}: changed while waiting: " + "; ".join(reasons))
+                continue
+        remove = ["git", "worktree", "remove", *(["--force", "--force"] if force else []), path]
+        r = subprocess.run(remove, capture_output=True, text=True)
+        if r.returncode != 0:
+            print(f"failed {label}: {r.stderr.strip()}", file=sys.stderr)
+            failed = True
+            continue
+        if branch:
+            r = subprocess.run(
+                ["git", "update-ref", "-d", f"refs/heads/{branch}", tree["head"]], capture_output=True, text=True
+            )
+            if r.returncode != 0:
+                print(f"removed {label} but could not delete branch: {r.stderr.strip()}", file=sys.stderr)
+                failed = True
+                continue
+            git("config", "--remove-section", f"branch.{branch}")
+        print(f"removed {label}")
+    return 1 if failed else 0
+
+
 COMMANDS = {"list": cmd_list, "refresh": cmd_refresh, "error": cmd_error}
 
 if __name__ == "__main__":
-    if len(sys.argv) != 2 or sys.argv[1] not in COMMANDS:
-        sys.exit(f"usage: wt-prs {{{'|'.join(COMMANDS)}}}")
-    COMMANDS[sys.argv[1]]()
+    cmd, args = (sys.argv[1], sys.argv[2:]) if len(sys.argv) > 1 else (None, [])
+    if cmd == "clean":
+        sys.exit(cmd_clean(args))
+    if cmd not in COMMANDS or args:
+        sys.exit(f"usage: wt-prs {{{'|'.join([*COMMANDS, 'clean'])}}}")
+    COMMANDS[cmd]()

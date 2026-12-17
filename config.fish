@@ -42,7 +42,11 @@ function fzf-git-recent --description "Switch to branch with fzf"
 end
 bind \cb fzf-git-recent
 
-function wt --description "Switch Git worktrees with fzf"
+function wt --description "Switch Git worktrees with fzf, or clean up finished ones"
+    if test "$argv[1]" = clean
+        wt-prs clean $argv[2..-1]
+        return
+    end
     set -l trees (wt-prs list); or return 1
     test (count $trees) -gt 0; or return 1
     if test (count $trees) -eq 1; and test (git rev-parse --is-bare-repository) = false
@@ -53,6 +57,9 @@ function wt --description "Switch Git worktrees with fzf"
         --bind 'start:reload-sync(wt-prs refresh)')
     and pushd (string split -m1 \t -- "$selected")[1]
 end
+complete -c wt -f -n __fish_use_subcommand -a clean -d "Remove worktrees whose work is merged or pushed"
+complete -c wt -f -n "__fish_seen_subcommand_from clean" -s f -l force -d "Remove even if work could be lost"
+complete -c wt -f -n "__fish_seen_subcommand_from clean" -s n -l dry-run -d "Show what would be removed"
 
 # fzf-open-editor
 function fzf-open-editor --description "Open in $EDITOR with fzf"
