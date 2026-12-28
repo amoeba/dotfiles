@@ -59,16 +59,21 @@ if [ "$DRY_RUN" = 0 ] && ! { [ -t 0 ] && [ -t 1 ]; }; then
   die "needs an interactive terminal (use --dry-run to only look)"
 fi
 
-if [ ${#ROOTS[@]} -eq 0 ]; then
-  for d in "$HOME_REAL/src" "$HOME_REAL/Library/Application Support/Sesh/worktrees"; do
-    [ -d "$d" ] && ROOTS+=("$(cd "$d" && pwd -P)")
-  done
-fi
-
 under_home() { case "$1" in "$HOME_REAL"/?*) return 0 ;; *) return 1 ;; esac; }
 if [ ${#ROOTS[@]} -gt 0 ]; then
   for d in "${ROOTS[@]}"; do
     under_home "$d" || die "only folders inside $HOME_REAL are supported: $d"
+  done
+else
+  for d in "$HOME_REAL/src" "$HOME_REAL/Library/Application Support/Sesh/worktrees"; do
+    [ -d "$d" ] || continue
+    real=$(cd "$d" && pwd -P) || continue
+    if under_home "$real"; then
+      ROOTS+=("$real")
+    else
+      note "Skipping $d: it is outside your home directory ($real)."
+      note "Rust toolchains pinned by projects there will not be recognised as pinned."
+    fi
   done
 fi
 
