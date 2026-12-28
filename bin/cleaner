@@ -1,0 +1,308 @@
+#!/bin/bash
+# cleaner: interactively free disk space used by developer tools.
+#
+# Safety rules:
+#   * Every removal is prompted for separately. The default answer is No.
+#   * There is no "yes to all" flag, and it refuses to run without a terminal.
+#   * Only known, re-creatable things are offered. No sudo.
+#   * Anything that looks in use is skipped, and re-checked after you say yes.
+#
+# Written for the bash 3.2 that ships with macOS.
+
+# shellcheck disable=SC2329  # functions are called by name at the end
+set -u
+
+PROG=cleaner
+DRY_RUN=0
+ROOTS=()
+FAILED=0
+CATEGORIES="caches npx go rust conda cargo"
+
+usage() {
+  cat <<EOF
+Usage: $PROG [--dry-run] [DIR...]
+
+Offers to remove developer caches and build output, one prompt at a time.
+
+  -n, --dry-run     Show what would be offered; never prompt or remove
+  -h, --help        Show this help
+
+  DIR...            Where to look for cargo projects and toolchain pins
+                    (default: ~/src and the Sesh worktrees)
+
+At each prompt: y = remove, n or Enter = keep, q = quit.
+EOF
+}
+
+die() { echo "$PROG: $*" >&2; exit 2; }
+note() { echo "  $*"; }
+section() { echo; echo "== $1"; }
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -n|--dry-run) DRY_RUN=1 ;;
+    -h|--help) usage; exit 0 ;;
+    -*) die "unknown option: $1 (try --help)" ;;
+    *)
+      [ -d "$1" ] || die "not a directory: $1"
+      ROOTS+=("$(cd "$1" && pwd -P)") || die "cannot open: $1" ;;
+  esac
+  shift
+done
+
+[ "$(id -u)" -ne 0 ] || die "do not run this as root"
+case "${HOME:-}" in /?*) ;; *) die "HOME is not set to an absolute path" ;; esac
+HOME_REAL=$(cd "$HOME" && pwd -P) || die "cannot open HOME"
+[ "$HOME_REAL" != / ] || die "HOME is /"
+if [ "$DRY_RUN" = 0 ] && ! { [ -t 0 ] && [ -t 1 ]; }; then
+  die "needs an interactive terminal (use --dry-run to only look)"
+fi
+
+if [ ${#ROOTS[@]} -eq 0 ]; then
+  for d in "$HOME_REAL/src" "$HOME_REAL/Library/Application Support/Sesh/worktrees"; do
+    [ -d "$d" ] && ROOTS+=("$d")
+  done
+fi
+
+have() { command -v "$1" >/dev/null 2>&1; }
+free_kb() { df -k "$HOME_REAL" | awk 'NR==2 {print $4}'; }
+human() { awk -v k="$1" 'BEGIN {if (k>=1048576) printf "%.1f GB",k/1048576; else printf "%.0f MB",k/1024}'; }
+size_kb() { du -sk "$1" 2>/dev/null | awk '{print $1+0}'; }
+
+# True if any process's command line contains the literal string $1. The list is
+# captured before matching so that the search cannot find itself.
+in_ps() {
+  local all
+  all=$(ps axww -o command=) || return 0  # cannot tell, so assume in use
+  case "$all" in *"$1"*) return 0 ;; esac
+  return 1
+}
+
+running() { pgrep -x "$1" >/dev/null 2>&1; }
+
+confirm() {
+  local answer
+  if [ "$DRY_RUN" = 1 ]; then
+    note "[dry run] would ask: $1"
+    return 1
+  fi
+  printf '  %s [y/N/q] ' "$1"
+  IFS= read -r answer </dev/tty || { echo; finish; }
+  case "$answer" in
+    y|Y|yes|YES) return 0 ;;
+    q|Q|quit) finish ;;
+    *) note "kept"; return 1 ;;
+  esac
+}
+
+report() {
+  if [ "$1" = 0 ]; then note "removed"; else note "FAILED (exit $1), see above"; FAILED=1; fi
+}
+
+# remove_dir PATH PARENT: delete PATH only if it is a real directory (not a
+# symlink) strictly inside PARENT, which must itself be strictly inside HOME.
+remove_dir() {
+  local path=$1 parent real
+  [ -d "$path" ] && [ ! -L "$path" ] || { note "refusing: not a plain directory: $path"; return 1; }
+  real=$(cd "$path" && pwd -P) || return 1
+  parent=$(cd "$2" && pwd -P) || return 1
+  case "$parent" in "$HOME_REAL"/?*) ;; *) note "refusing: outside HOME: $parent"; return 1 ;; esac
+  case "$real" in "$parent"/?*) ;; *) note "refusing: outside $parent: $real"; return 1 ;; esac
+  rm -rf -- "$real"
+}
+
+finish() {
+  local after
+  after=$(free_kb)
+  echo
+  echo "Free space: $(human "$START_KB") before, $(human "$after") now."
+  exit "$FAILED"
+}
+
+# offer_cache LABEL PATH BUSY_PROCESSES COMMAND...
+offer_cache() {
+  local label=$1 path=$2 busy=$3 kb p
+  shift 3
+  [ -n "$path" ] && [ -d "$path" ] || return 0
+  kb=$(size_kb "$path")
+  [ "$kb" -ge 10240 ] || return 0
+  echo; echo "$label: $(human "$kb")"; note "$path"
+  for p in $busy; do
+    running "$p" && { note "skipped: $p is running"; return 0; }
+  done
+  confirm "Clear it? It is re-downloaded as needed." || return 0
+  for p in $busy; do
+    running "$p" && { note "skipped: $p has started running"; return 0; }
+  done
+  "$@"
+  report $?
+}
+
+do_caches() {
+  section "Package caches"
+  local c
+  have uv && offer_cache "uv cache" "$(uv cache dir 2>/dev/null)" "uv uvx" uv cache clean
+  if have npm; then
+    c=$(npm config get cache 2>/dev/null)
+    offer_cache "npm cache" "$c/_cacache" "" npm cache clean --force
+  fi
+  have pip3 && offer_cache "pip cache" "$(pip3 cache dir 2>/dev/null)" "pip pip3" pip3 cache purge
+  if have yarn; then
+    case "$(cd / && yarn --version 2>/dev/null)" in
+      1.*) offer_cache "Yarn cache" "$(cd / && yarn cache dir 2>/dev/null)" "yarn" yarn cache clean ;;
+    esac
+  fi
+  if have brew; then
+    c=$(brew --cache 2>/dev/null)
+    # Only the downloads: "brew cleanup" would also remove old installed versions.
+    [ -n "$c" ] && offer_cache "Homebrew downloads" "$c/downloads" "brew" remove_dir "$c/downloads" "$c"
+  fi
+}
+
+# Prints why an npx install looks in use; false if it does not.
+npx_busy() {
+  local dir=$1 deps dep
+  in_ps "_npx/$(basename "$dir")" && { echo "a process is running from it"; return 0; }
+  # Servers can hide their path, so also match on package names.
+  deps=$(plutil -extract dependencies raw -o - "$dir/package.json" 2>/dev/null) \
+    || { echo "cannot tell which package it holds"; return 0; }
+  while IFS= read -r dep; do
+    [ -n "$dep" ] || continue
+    in_ps "${dep##*/}" && { echo "$dep appears to be running"; return 0; }
+  done <<EOF
+$deps
+EOF
+  return 1
+}
+
+do_npx() {
+  section "npx installs"
+  local root="$HOME_REAL/.npm/_npx" dir why deps
+  [ -d "$root" ] || { note "none"; return 0; }
+  for dir in "$root"/*; do
+    [ -d "$dir" ] && [ ! -L "$dir" ] || continue
+    deps=$(plutil -extract dependencies raw -o - "$dir/package.json" 2>/dev/null | tr '\n' ' ')
+    echo; echo "${deps:-unknown package}: $(human "$(size_kb "$dir")")"; note "$dir"
+    if why=$(npx_busy "$dir"); then note "skipped: $why"; continue; fi
+    confirm "Remove this install?" || continue
+    if why=$(npx_busy "$dir"); then note "skipped: $why"; continue; fi
+    remove_dir "$dir" "$root"
+    report $?
+  done
+}
+
+do_go() {
+  section "Go module cache"
+  have go || { note "go is not installed"; return 0; }
+  offer_cache "Go modules" "$(cd / && go env GOMODCACHE 2>/dev/null)" "go gopls" go clean -modcache
+}
+
+# Lists "channel<TAB>file" for every toolchain pin under the search roots.
+list_pins() {
+  [ ${#ROOTS[@]} -gt 0 ] || return 0
+  find "${ROOTS[@]}" \( -name node_modules -o -name target \) -prune -o \
+    \( -name rust-toolchain -o -name rust-toolchain.toml \) -type f -print 2>/dev/null |
+  while IFS= read -r f; do
+    awk -v f="$f" '
+      /^[ \t]*#/ {next}
+      /^[ \t]*channel[ \t]*=/ {split($0, a, /["\047]/); print a[2] "\t" f; exit}
+      /^[ \t]*[0-9a-z][-0-9a-z._]*[ \t]*$/ {gsub(/[ \t]/, ""); print $0 "\t" f; exit}' "$f"
+  done
+}
+
+do_rust() {
+  section "Rust toolchains"
+  have rustup || { note "rustup is not installed"; return 0; }
+  local pins home line name pin
+  pins=$(list_pins)
+  home=$(rustup show home 2>/dev/null) || { note "cannot find the rustup home"; return 0; }
+  while IFS= read -r line; do
+    name=${line%% *}
+    [ -n "$name" ] && [ -d "$home/toolchains/$name" ] || continue
+    echo; echo "$name: $(human "$(size_kb "$home/toolchains/$name")")"
+    case "$line" in *"("*) note "skipped: ${line#* }"; continue ;; esac
+    if rustup override list 2>/dev/null | grep -qF -- "$name"; then
+      note "skipped: used by a rustup override"; continue
+    fi
+    pin=$(printf '%s\n' "$pins" | awk -F '\t' -v n="$name" \
+      '$1 != "" && (n == $1 || index(n, $1 "-") == 1) {print $2; exit}')
+    [ -z "$pin" ] || { note "skipped: pinned by $pin"; continue; }
+    in_ps "toolchains/$name/" && { note "skipped: in use"; continue; }
+    note "not the default, and not pinned under the searched directories"
+    confirm "Uninstall this toolchain?" || continue
+    in_ps "toolchains/$name/" && { note "skipped: now in use"; continue; }
+    rustup toolchain uninstall "$name"
+    report $?
+  done <<EOF
+$(rustup toolchain list 2>/dev/null)
+EOF
+}
+
+do_conda() {
+  section "Conda environments"
+  have conda || { note "conda is not installed"; return 0; }
+  local base env backup dir="$HOME_REAL/conda-env-backups"
+  base=$(conda info --base 2>/dev/null) || { note "cannot find the conda base"; return 0; }
+  for env in "$base"/envs/*; do
+    [ -d "$env/conda-meta" ] && [ ! -L "$env" ] || continue
+    echo; echo "$(basename "$env"): $(human "$(size_kb "$env")"), last changed $(stat -f %Sm -t %Y-%m-%d "$env/conda-meta/history" 2>/dev/null)"
+    note "$env"
+    in_ps "$env/" && { note "skipped: in use"; continue; }
+    confirm "Save its package list to $dir, then remove it?" || continue
+    in_ps "$env/" && { note "skipped: now in use"; continue; }
+    backup="$dir/$(basename "$env")-$(date +%Y%m%d-%H%M%S).yml"
+    if ! { mkdir -p "$dir" && conda env export -p "$env" >"$backup" && [ -s "$backup" ]; }; then
+      note "kept: could not save the package list"; FAILED=1; continue
+    fi
+    note "saved $backup"
+    conda env remove -y -p "$env"
+    report $?
+  done
+}
+
+# Prints why a target dir looks in use; false if it does not.
+target_busy() {
+  local target=$1 project pids cwd
+  project=$(dirname "$target")
+  in_ps "$target/" && { echo "a process is using it"; return 0; }
+  pids=$(pgrep -x 'cargo|rustc|rust-analyzer|clippy-driver' | paste -sd, -)
+  [ -n "$pids" ] || return 1
+  while IFS= read -r cwd; do
+    case "$cwd/" in "$project"/*) echo "a build is running in $cwd"; return 0 ;; esac
+  done <<EOF
+$(lsof -a -d cwd -p "$pids" -Fn 2>/dev/null | sed -n 's/^n//p')
+EOF
+  return 1
+}
+
+do_cargo() {
+  section "Cargo target directories"
+  [ ${#ROOTS[@]} -gt 0 ] || { note "nowhere to look"; return 0; }
+  local target project why kb
+  while IFS= read -r -d '' target; do
+    project=$(dirname "$target")
+    # Must be something cargo made, next to a Cargo.toml.
+    [ -f "$project/Cargo.toml" ] && [ -f "$target/.rustc_info.json" ] || continue
+    grep -q '^Signature: 8a477f597d28d172789f06886806bc55' "$target/CACHEDIR.TAG" 2>/dev/null || continue
+    kb=$(size_kb "$target")
+    [ "$kb" -ge 10240 ] || continue
+    echo; echo "$(basename "$project"): $(human "$kb")"; note "$target"
+    if [ -n "$(git -C "$project" ls-files -- target 2>/dev/null | head -1)" ]; then
+      note "skipped: contains files tracked by git"; continue
+    fi
+    if why=$(target_busy "$target"); then note "skipped: $why"; continue; fi
+    confirm "Delete this build output? The next build starts from scratch." || continue
+    if why=$(target_busy "$target"); then note "skipped: $why"; continue; fi
+    remove_dir "$target" "$project"
+    report $?
+  done < <(find "${ROOTS[@]}" \( -name node_modules -o -name .git \) -prune -o \
+    -type d -name target -prune -print0 2>/dev/null)
+}
+
+START_KB=$(free_kb)
+echo "Free space: $(human "$START_KB")"
+[ "$DRY_RUN" = 1 ] && echo "Dry run: nothing will be removed."
+for category in $CATEGORIES; do
+  "do_$category"
+done
+finish
