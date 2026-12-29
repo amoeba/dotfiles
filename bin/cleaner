@@ -4,7 +4,8 @@
 # Safety rules:
 #   * Every removal is prompted for separately. The default answer is No.
 #   * There is no "yes to all" flag, and it refuses to run without a terminal.
-#   * Only known, re-creatable things are offered. No sudo.
+#   * Only known, re-creatable things are offered. No sudo. The exception is
+#     wrangler state, which can hold local dev data; its prompt says so.
 #   * Anything that looks in use is skipped, and re-checked after you say yes.
 #
 # Written for the bash 3.2 that ships with macOS.
@@ -16,20 +17,25 @@ PROG=cleaner
 DRY_RUN=0
 ROOTS=()
 FAILED=0
-CATEGORIES="caches npx go rust conda cargo"
+CATEGORIES="caches library npx go rust ruby conda agents cargo dotnet wrangler"
+MIN_SIZE=100M
+SMALL=0
 
 usage() {
   cat <<EOF
-Usage: $PROG [--dry-run] [DIR...]
+Usage: $PROG [--dry-run] [--min-size SIZE] [DIR...]
 
 Offers to remove developer caches and build output, one prompt at a time.
 
   -n, --dry-run     Show what would be offered; never prompt or remove
+  -m, --min-size SIZE
+                    Only offer things at least this big, such as 500K, 100M or
+                    2G (default: $MIN_SIZE; a plain number is in MB; 0 = all)
   -h, --help        Show this help
 
-  DIR...            Where to look for cargo projects and toolchain pins
-                    (default: ~/src and the Sesh worktrees). Must be inside
-                    your home directory.
+  DIR...            Where to look for cargo, .NET and wrangler projects, and
+                    Rust and Ruby version pins (default: ~/src and the Sesh worktrees).
+                    Must be inside your home directory.
 
 At each prompt: y = remove, n or Enter = keep, q = quit.
 EOF
@@ -37,11 +43,26 @@ EOF
 
 die() { echo "$PROG: $*" >&2; exit 2; }
 note() { echo "  $*"; }
+
+# Prints size $1 (such as 500K, 100M or 2G) in KB; false if it is not a size.
+parse_size() {
+  local num=${1%[KkMmGg]}
+  case "$num" in ''|*[!0-9]*|?????????*) return 1 ;; esac
+  num=$((10#$num))
+  case "$1" in
+    *[Kk]) echo "$num" ;;
+    *[Gg]) echo $((num * 1048576)) ;;
+    *) echo $((num * 1024)) ;;
+  esac
+}
+
 section() { echo; echo "== $1"; }
 
 while [ $# -gt 0 ]; do
   case "$1" in
     -n|--dry-run) DRY_RUN=1 ;;
+    -m|--min-size) [ $# -ge 2 ] || die "$1 needs a size"; MIN_SIZE=$2; shift ;;
+    --min-size=*) MIN_SIZE=${1#*=} ;;
     -h|--help) usage; exit 0 ;;
     -*) die "unknown option: $1 (try --help)" ;;
     *)
@@ -51,6 +72,7 @@ while [ $# -gt 0 ]; do
   shift
 done
 
+MIN_KB=$(parse_size "$MIN_SIZE") || die "not a size: $MIN_SIZE (try 100M)"
 [ "$(id -u)" -ne 0 ] || die "do not run this as root"
 case "${HOME:-}" in /?*) ;; *) die "HOME is not set to an absolute path" ;; esac
 HOME_REAL=$(cd "$HOME" && pwd -P) || die "cannot open HOME"
@@ -72,7 +94,7 @@ else
       ROOTS+=("$real")
     else
       note "Skipping $d: it is outside your home directory ($real)."
-      note "Rust toolchains pinned by projects there will not be recognised as pinned."
+      note "Rust and Ruby versions pinned by projects there will not be recognised as pinned."
     fi
   done
 fi
@@ -84,7 +106,14 @@ cd / || die "cannot cd to /"
 have() { command -v "$1" >/dev/null 2>&1; }
 free_kb() { df -k "$HOME_REAL" | awk 'NR==2 {print $4}'; }
 human() { awk -v k="$1" 'BEGIN {if (k>=1048576) printf "%.1f GB",k/1048576; else printf "%.0f MB",k/1024}'; }
-size_kb() { du -sk "$1" 2>/dev/null | awk '{print $1+0}'; }
+size_kb() { du -sk "$@" 2>/dev/null | awk '{t += $1} END {print t+0}'; }
+
+# True if $1 KB reaches the size limit. Counts what does not, for the summary.
+big_enough() {
+  [ "$1" -ge "$MIN_KB" ] && return 0
+  SMALL=$((SMALL + 1))
+  return 1
+}
 
 # True if any process's command line contains the literal string $1. The list is
 # captured before matching so that the search cannot find itself.
@@ -119,7 +148,7 @@ in_use() { in_ps "$1/" || open_in "$1"; }
 running() {
   local all
   pgrep -x "$1" >/dev/null 2>&1 && [ "$1" != npm ] && return 0
-  case "$1" in brew|yarn|pip|npm) ;; *) return 1 ;; esac
+  case "$1" in brew|yarn|pip|npm|conda|mamba) ;; *) return 1 ;; esac
   all=$(ps axww -o command=) || return 0
   printf '%s\n' "$all" | TOOL="$1" awk '
     {
@@ -170,6 +199,7 @@ finish() {
   local after
   after=$(free_kb)
   echo
+  [ "$SMALL" = 0 ] || echo "Not shown: $SMALL smaller than $MIN_SIZE (see --min-size)."
   echo "Free space: $(human "$START_KB") before, $(human "$after") now."
   exit "$FAILED"
 }
@@ -191,16 +221,18 @@ offer_cache() {
   shift 3
   [ -n "$path" ] && [ -d "$path" ] || return 0
   kb=$(size_kb "$path")
-  [ "$kb" -ge 10240 ] || return 0
+  big_enough "$kb" || return 0
   echo; echo "$label: $(human "$kb")"; note "$path"
   # shellcheck disable=SC2086  # TOOLS is a space-separated list
   if why=$(cache_busy "$path" $tools); then note "skipped: $why"; return 0; fi
-  confirm "Clear it? It is re-downloaded as needed." || return 0
+  confirm "Clear it? It is rebuilt or re-downloaded as needed." || return 0
   # shellcheck disable=SC2086
   if why=$(cache_busy "$path" $tools); then note "skipped: $why"; return 0; fi
   "$@"
   report $?
 }
+
+nuget_dir() { dotnet nuget locals "$1" --list 2>/dev/null | sed -n "s/^.*$1: //p"; }
 
 do_caches() {
   section "Package caches"
@@ -216,11 +248,55 @@ do_caches() {
       1.*) offer_cache "Yarn cache" "$(yarn cache dir 2>/dev/null)" "yarn" yarn cache clean ;;
     esac
   fi
+  if have dotnet; then
+    offer_cache "NuGet packages" "$(nuget_dir global-packages)" "dotnet MSBuild" \
+      dotnet nuget locals global-packages --clear
+    offer_cache "NuGet downloads" "$(nuget_dir http-cache)" "dotnet MSBuild" \
+      dotnet nuget locals http-cache --clear
+  fi
   if have brew; then
     c=$(brew --cache 2>/dev/null)
     # Only the downloads: "brew cleanup" would also remove old installed versions.
     under_home "$c" && offer_cache "Homebrew downloads" "$c/downloads" "brew" remove_dir "$c/downloads" "$c"
   fi
+}
+
+# offer_library LABEL APP NAME: offer ~/Library/Caches/NAME. APP is the name of the
+# application that owns it, which must not be running, or "" if there is none.
+offer_library() {
+  local label=$1 app=$2 parent="$HOME_REAL/Library/Caches" path kb
+  path="$parent/$3"
+  [ -d "$path" ] && [ ! -L "$path" ] || return 0
+  kb=$(size_kb "$path")
+  big_enough "$kb" || return 0
+  echo; echo "$label: $(human "$kb")"; note "$path"
+  if [ -n "$app" ] && in_ps "/$app.app/"; then note "skipped: quit $app first"; return 0; fi
+  in_use "$path" && { note "skipped: in use"; return 0; }
+  confirm "Clear it? It fills up again with use." || return 0
+  if [ -n "$app" ] && in_ps "/$app.app/"; then note "skipped: $app is now running"; return 0; fi
+  in_use "$path" && { note "skipped: now in use"; return 0; }
+  remove_dir "$path" "$parent"
+  report $?
+}
+
+# Only folders known to hold nothing but cache are listed. Others in there are
+# not safe to clear: some apps keep attachments, virtualenvs or programs in it.
+do_library() {
+  section "Application caches"
+  local dir name
+  offer_library "Chrome" "Google Chrome" Google/Chrome
+  offer_library "Firefox" "Firefox" Firefox
+  offer_library "Zen" "Zen Browser" zen
+  offer_library "Thunderbird" "Thunderbird" Thunderbird
+  offer_library "Spotify" "Spotify" com.spotify.client
+  offer_library "Steam" "Steam" Steam
+  offer_library "node-gyp headers" "" node-gyp
+  offer_library "ccache" "" ccache
+  # Updates downloaded by Electron apps, which stay behind once installed.
+  for dir in "$HOME_REAL"/Library/Caches/*-updater; do
+    name=${dir##*/}
+    offer_library "Downloaded update for ${name%-updater}" "" "$name"
+  done
 }
 
 # Prints why an npx install looks in use; false if it does not.
@@ -242,7 +318,7 @@ EOF
 
 do_npx() {
   section "npx installs"
-  local root="" dir why deps
+  local root="" dir why deps kb
   have npm && root=$(npm config get cache 2>/dev/null)
   root="${root:-$HOME_REAL/.npm}/_npx"
   [ -d "$root" ] || { note "none"; return 0; }
@@ -250,8 +326,10 @@ do_npx() {
   under_home "$root" || { note "skipped: outside your home directory: $root"; return 0; }
   for dir in "$root"/*; do
     [ -d "$dir" ] && [ ! -L "$dir" ] || continue
+    kb=$(size_kb "$dir")
+    big_enough "$kb" || continue
     deps=$(plutil -extract dependencies raw -o - "$dir/package.json" 2>/dev/null | tr '\n' ' ')
-    echo; echo "${deps:-unknown package}: $(human "$(size_kb "$dir")")"; note "$dir"
+    echo; echo "${deps:-unknown package}: $(human "$kb")"; note "$dir"
     if why=$(npx_busy "$dir"); then note "skipped: $why"; continue; fi
     confirm "Remove this install?" || continue
     if why=$(npx_busy "$dir"); then note "skipped: $why"; continue; fi
@@ -261,9 +339,10 @@ do_npx() {
 }
 
 do_go() {
-  section "Go module cache"
+  section "Go caches"
   have go || { note "go is not installed"; return 0; }
   offer_cache "Go modules" "$(go env GOMODCACHE 2>/dev/null)" "go gopls" go clean -modcache
+  offer_cache "Go build cache" "$(go env GOCACHE 2>/dev/null)" "go gopls" go clean -cache
 }
 
 # Lists "channel<TAB>file" for every toolchain pin under the search roots.
@@ -282,13 +361,15 @@ list_pins() {
 do_rust() {
   section "Rust toolchains"
   have rustup || { note "rustup is not installed"; return 0; }
-  local pins home line name pin
+  local pins home line name pin kb
   pins=$(list_pins)
   home=$(rustup show home 2>/dev/null) || { note "cannot find the rustup home"; return 0; }
   while IFS= read -r line; do
     name=${line%% *}
     [ -n "$name" ] && [ -d "$home/toolchains/$name" ] || continue
-    echo; echo "$name: $(human "$(size_kb "$home/toolchains/$name")")"
+    kb=$(size_kb "$home/toolchains/$name")
+    big_enough "$kb" || continue
+    echo; echo "$name: $(human "$kb")"
     case "$line" in *"("*) note "skipped: ${line#* }"; continue ;; esac
     if rustup override list 2>/dev/null | grep -qF -- "$name"; then
       note "skipped: used by a rustup override"; continue
@@ -307,14 +388,212 @@ $(rustup toolchain list 2>/dev/null)
 EOF
 }
 
+# Lists "version<TAB>file" for every Ruby version asked for by a project under the
+# search roots or by a version manager's global settings.
+list_ruby_pins() {
+  {
+    for f in "$HOME_REAL/.ruby-version" "$HOME_REAL/.tool-versions" "$HOME_REAL/.mise.toml" \
+      "$HOME_REAL/mise.toml" "$HOME_REAL/.config/mise/config.toml"; do
+      [ -f "$f" ] && printf '%s\n' "$f"
+    done
+    have rbenv && [ -f "$HOME_REAL/.rbenv/version" ] && echo "$HOME_REAL/.rbenv/version"
+    [ ${#ROOTS[@]} -gt 0 ] && find "${ROOTS[@]}" \
+      \( -name node_modules -o -name target -o -name .git \) -prune -o \
+      \( -name .ruby-version -o -name .tool-versions -o -name .mise.toml \
+      -o -name mise.toml -o -name Gemfile \) -type f -print 2>/dev/null
+  } | while IFS= read -r f; do
+    awk -v f="$f" '
+      function pin(v) {sub(/^ruby-/, "", v); if (v ~ /^[0-9]/) print v "\t" f}
+      /^[ \t]*#/ {next}
+      f ~ /\/(\.ruby-version|version)$/ {pin($1); next}
+      f ~ /\/\.tool-versions$/ {if ($1 == "ruby") for (i = 2; i <= NF; i++) pin($i); next}
+      /^[ \t]*ruby[ \t]*[=( \t]/ {n = split($0, a, /["\047]/); for (i = 2; i <= n; i += 2) pin(a[i])}' "$f"
+  done
+}
+
+# find_pin PINS VERSION: prints the file asking for VERSION. "3.4" covers 3.4.x.
+find_pin() {
+  printf '%s\n' "$1" | awk -F '\t' -v v="$2" \
+    '$1 != "" && (v == $1 || index(v, $1 ".") == 1) {print $2; exit}'
+}
+
+# Lists the versions of all installed Rubies, one per line.
+installed_rubies() {
+  local dir
+  for dir in "$HOME_REAL"/.rubies/* "$HOME_REAL"/.rbenv/versions/* \
+    "$HOME_REAL"/.local/share/mise/installs/ruby/*; do
+    [ -x "$dir/bin/ruby" ] || continue
+    dir=${dir##*/}; echo "${dir#ruby-}"
+  done
+  for dir in /opt/homebrew/bin/ruby /usr/local/bin/ruby /usr/bin/ruby; do
+    [ -x "$dir" ] && "$dir" -e 'puts RUBY_VERSION' 2>/dev/null
+  done
+}
+
+# offer_rubies MANAGER PARENT: offer the Rubies in PARENT, except the newest one
+# and any that are pinned.
+offer_rubies() {
+  local manager=$1 parent=$2 pins=$3 dir name version newest="" pin kb
+  [ -d "$parent" ] || return 0
+  parent=$(cd "$parent" && pwd -P) || return 0
+  # With rbenv itself gone, nothing selects its Rubies any more.
+  if [ "$manager" != rbenv ] || have rbenv; then
+    newest=$(for dir in "$parent"/*; do
+      [ -x "$dir/bin/ruby" ] && [ ! -L "$dir" ] && echo "${dir##*/}"
+    done | sort -V | tail -1)
+  fi
+  for dir in "$parent"/*; do
+    [ -x "$dir/bin/ruby" ] && [ ! -L "$dir" ] || continue
+    name=${dir##*/}; version=${name#ruby-}
+    kb=$(size_kb "$dir")
+    big_enough "$kb" || continue
+    echo; echo "Ruby $version ($manager): $(human "$kb")"; note "$dir"
+    [ "$name" != "$newest" ] || { note "skipped: the newest one here"; continue; }
+    pin=$(find_pin "$pins" "$version")
+    [ -z "$pin" ] || { note "skipped: pinned by $pin"; continue; }
+    in_use "$dir" && { note "skipped: in use"; continue; }
+    confirm "Remove this Ruby and the gems inside it?" || continue
+    in_use "$dir" && { note "skipped: now in use"; continue; }
+    if [ "$manager" = mise ] && have mise; then
+      mise uninstall "ruby@$version"
+    else
+      remove_dir "$dir" "$parent"
+    fi
+    report $?
+  done
+}
+
+do_ruby() {
+  section "Ruby versions and gems"
+  local pins installed dir version pin kb root="$HOME_REAL/.gem/ruby"
+  pins=$(list_ruby_pins)
+  offer_rubies ruby-install "$HOME_REAL/.rubies" "$pins"
+  offer_rubies rbenv "$HOME_REAL/.rbenv/versions" "$pins"
+  offer_rubies mise "$HOME_REAL/.local/share/mise/installs/ruby" "$pins"
+
+  [ -d "$root" ] || return 0
+  root=$(cd "$root" && pwd -P) || return 0
+  installed=$(installed_rubies)
+  for dir in "$root"/*; do
+    [ -d "$dir" ] && [ ! -L "$dir" ] || continue
+    version=${dir##*/}
+    # Gem folders are named after the Ruby (chruby) or after its x.y.0 ABI
+    # version (RubyGems), so x.y.0 may belong to any installed x.y.
+    case "$version" in
+      *.*.0) printf '%s\n' "$installed" | grep -q "^${version%.0}\." && continue ;;
+      *) printf '%s\n' "$installed" | grep -qxF -- "$version" && continue ;;
+    esac
+    kb=$(size_kb "$dir")
+    big_enough "$kb" || continue
+    echo; echo "Gems for Ruby $version: $(human "$kb")"; note "$dir"
+    note "that Ruby is not installed"
+    # Only exact pins: an installed Ruby may well satisfy a looser one.
+    pin=$(printf '%s\n' "$pins" | awk -F '\t' -v v="$version" '$1 == v {print $2; exit}')
+    [ -z "$pin" ] || note "but $pin asks for it; you would need to reinstall the gems too"
+    in_use "$dir" && { note "skipped: in use"; continue; }
+    confirm "Remove these gems?" || continue
+    in_use "$dir" && { note "skipped: now in use"; continue; }
+    remove_dir "$dir" "$root"
+    report $?
+  done
+}
+
+# True if version $1 is older than version $2.
+older() {
+  [ "$1" != "$2" ] && [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | head -1)" = "$1" ]
+}
+
+# Like in_use, but for a single program file.
+file_in_use() { in_ps "$1" || [ -n "$(lsof -nPw -t -- "$1" 2>/dev/null)" ]; }
+
+# offer_agent NAME VERSION CURRENT PATH PARENT: offer an old copy of a coding
+# agent. PATH is a program file or a directory directly inside PARENT.
+offer_agent() {
+  local name=$1 version=$2 current=$3 path=$4 parent=$5 kb check=in_use
+  [ ! -L "$path" ] || return 0
+  # Anything newer than the current version may be an update being installed.
+  older "$version" "$current" || return 0
+  [ -d "$path" ] || check=file_in_use
+  kb=$(size_kb "$path")
+  big_enough "$kb" || return 0
+  echo; echo "$name $version: $(human "$kb") (current is $current)"; note "$path"
+  "$check" "$path" && { note "skipped: in use"; return 0; }
+  confirm "Remove this old version?" || return 0
+  "$check" "$path" && { note "skipped: now in use"; return 0; }
+  if [ -d "$path" ]; then remove_dir "$path" "$parent"; else rm -f -- "$path"; fi
+  report $?
+}
+
+do_agents() {
+  section "Old Claude Code and Codex versions"
+  local dir current path version link
+  dir="$HOME_REAL/.local/share/claude/versions"
+  current=$(readlink "$HOME_REAL/.local/bin/claude" 2>/dev/null)
+  if [ -d "$dir" ] && [ "${current%/*}" = "$dir" ] && [ -e "$current" ]; then
+    current=${current##*/}
+    # A version is a program file, or a link into bundles/VERSION@BUILD.
+    for path in "$dir"/[0-9]* "$dir"/bundles/[0-9]*; do
+      [ -e "$path" ] || continue
+      version=${path##*/}; version=${version%%@*}
+      offer_agent "Claude Code" "$version" "$current" "$path" "${path%/*}"
+      link="$dir/$version"
+      # Do not leave a link to a bundle that was just removed.
+      if [ "$DRY_RUN" = 0 ] && [ -L "$link" ] && [ ! -e "$link" ]; then rm -f -- "$link"; fi
+    done
+  elif [ -d "$dir" ]; then
+    note "skipped Claude Code: cannot tell which version is current"
+  fi
+  for dir in "$HOME_REAL"/.codex/packages/*/releases; do
+    [ -d "$dir" ] || continue
+    current=$(readlink "${dir%/*}/current" 2>/dev/null)
+    [ -n "$current" ] && [ -d "$dir/${current##*/}" ] \
+      || { note "skipped $dir: cannot tell which version is current"; continue; }
+    current=${current##*/}
+    for path in "$dir"/[0-9]*; do
+      [ -d "$path" ] || continue
+      version=${path##*/}
+      offer_agent "Codex" "${version%%-*}" "${current%%-*}" "$path" "$dir"
+    done
+  done
+}
+
+# conda_reclaimable BASE: prints how many KB "conda clean --all" would free. The
+# package folder's own size will not do: environments share files with it.
+conda_reclaimable() {
+  local json key bytes total=0
+  json=$(conda clean --all --dry-run --json 2>/dev/null) || return 1
+  for key in tarballs packages; do
+    bytes=$(printf '%s' "$json" | plutil -extract "$key.total_size" raw -o - - 2>/dev/null)
+    case "$bytes" in ''|*[!0-9]*) return 1 ;; esac
+    total=$((total + bytes / 1024))
+  done
+  [ ! -d "$1/pkgs/cache" ] || total=$((total + $(size_kb "$1/pkgs/cache")))
+  echo "$total"
+}
+
+# Runs after the environments, as removing those leaves unused packages behind.
+offer_conda_cache() {
+  local base=$1 kb why
+  kb=$(conda_reclaimable "$base") || { note "cannot tell the size of the package cache"; return 0; }
+  big_enough "$kb" || return 0
+  echo; echo "Conda package cache: $(human "$kb") unused"; note "$base/pkgs"
+  if why=$(cache_busy "$base/pkgs" conda mamba); then note "skipped: $why"; return 0; fi
+  confirm "Clear it? Packages no environment uses are re-downloaded as needed." || return 0
+  if why=$(cache_busy "$base/pkgs" conda mamba); then note "skipped: $why"; return 0; fi
+  conda clean --all --yes
+  report $?
+}
+
 do_conda() {
-  section "Conda environments"
+  section "Conda environments and packages"
   have conda || { note "conda is not installed"; return 0; }
-  local base env backup dir="$HOME_REAL/conda-env-backups"
+  local base env backup kb dir="$HOME_REAL/conda-env-backups"
   base=$(conda info --base 2>/dev/null) || { note "cannot find the conda base"; return 0; }
   for env in "$base"/envs/*; do
     [ -d "$env/conda-meta" ] && [ ! -L "$env" ] || continue
-    echo; echo "$(basename "$env"): $(human "$(size_kb "$env")"), last changed $(stat -f %Sm -t %Y-%m-%d "$env/conda-meta/history" 2>/dev/null)"
+    kb=$(size_kb "$env")
+    big_enough "$kb" || continue
+    echo; echo "$(basename "$env"): $(human "$kb"), last changed $(stat -f %Sm -t %Y-%m-%d "$env/conda-meta/history" 2>/dev/null)"
     note "$env"
     in_use "$env" && { note "skipped: in use"; continue; }
     confirm "Save its package list to $dir, then remove it?" || continue
@@ -327,45 +606,115 @@ do_conda() {
     conda env remove -y -p "$env"
     report $?
   done
+  offer_conda_cache "$base"
 }
 
-# Prints why a target dir looks in use; false if it does not.
-target_busy() {
-  local target=$1 project pids cwd
-  project=$(dirname "$target")
-  in_use "$target" && { echo "a process is using it"; return 0; }
-  pids=$(pgrep -x 'cargo|rustc|rust-analyzer|clippy-driver' | paste -sd, -)
+# project_busy PROJECT PROCESSES DIR...: prints why build output looks in use;
+# false if it does not. PROCESSES is a pgrep pattern of the tools that write to it.
+project_busy() {
+  local project=$1 procs=$2 dir pids cwd
+  shift 2
+  for dir in "$@"; do
+    in_use "$dir" && { echo "a process is using it"; return 0; }
+  done
+  pids=$(pgrep -x "$procs" | paste -sd, -)
   [ -n "$pids" ] || return 1
   while IFS= read -r cwd; do
-    case "$cwd/" in "$project"/*) echo "a build is running in $cwd"; return 0 ;; esac
+    case "$cwd/" in "$project"/*) echo "a build tool or dev server is running in $cwd"; return 0 ;; esac
   done <<EOF
 $(lsof -a -d cwd -p "$pids" -Fn 2>/dev/null | sed -n 's/^n//p')
 EOF
   return 1
 }
 
+# offer_project PROJECT PROCESSES QUESTION DIR...: offer to delete DIRs, all of
+# them directly inside PROJECT, as one item.
+offer_project() {
+  local project=$1 procs=$2 question=$3 dir kb why status=0
+  shift 3
+  kb=$(size_kb "$@")
+  big_enough "$kb" || return 0
+  echo; echo "${project##*/}: $(human "$kb")"
+  for dir in "$@"; do note "$dir"; done
+  for dir in "$@"; do
+    if [ -n "$(git -C "$project" ls-files -- "${dir##*/}" 2>/dev/null | head -1)" ]; then
+      note "skipped: contains files tracked by git"; return 0
+    fi
+  done
+  if why=$(project_busy "$project" "$procs" "$@"); then note "skipped: $why"; return 0; fi
+  confirm "$question" || return 0
+  if why=$(project_busy "$project" "$procs" "$@"); then note "skipped: $why"; return 0; fi
+  for dir in "$@"; do
+    remove_dir "$dir" "$project" || status=$?
+  done
+  report "$status"
+}
+
 do_cargo() {
   section "Cargo target directories"
   [ ${#ROOTS[@]} -gt 0 ] || { note "nowhere to look"; return 0; }
-  local target project why kb
+  local target project
   while IFS= read -r -d '' target; do
     project=$(dirname "$target")
     # Must be something cargo made, next to a Cargo.toml.
     [ -f "$project/Cargo.toml" ] && [ -f "$target/.rustc_info.json" ] || continue
     grep -q '^Signature: 8a477f597d28d172789f06886806bc55' "$target/CACHEDIR.TAG" 2>/dev/null || continue
-    kb=$(size_kb "$target")
-    [ "$kb" -ge 10240 ] || continue
-    echo; echo "$(basename "$project"): $(human "$kb")"; note "$target"
-    if [ -n "$(git -C "$project" ls-files -- target 2>/dev/null | head -1)" ]; then
-      note "skipped: contains files tracked by git"; continue
-    fi
-    if why=$(target_busy "$target"); then note "skipped: $why"; continue; fi
-    confirm "Delete this build output? The next build starts from scratch." || continue
-    if why=$(target_busy "$target"); then note "skipped: $why"; continue; fi
-    remove_dir "$target" "$project"
-    report $?
+    offer_project "$project" 'cargo|rustc|rust-analyzer|clippy-driver' \
+      "Delete this build output? The next build starts from scratch." "$target"
   done < <(find "${ROOTS[@]}" \( -name node_modules -o -name .git \) -prune -o \
     -type d -name target -prune -print0 2>/dev/null)
+}
+
+# True if directory $1 directly contains a file matching one of the globs after it.
+has_file() {
+  local dir=$1 glob f
+  shift
+  for glob in "$@"; do
+    # Only the glob may be expanded, and it contains no spaces.
+    # shellcheck disable=SC2086
+    for f in "$dir"/$glob; do [ -f "$f" ] && return 0; done
+  done
+  return 1
+}
+
+do_dotnet() {
+  section ".NET build output"
+  [ ${#ROOTS[@]} -gt 0 ] || { note "nowhere to look"; return 0; }
+  local dir project dirs
+  while IFS= read -r -d '' dir; do
+    project=$(dirname "$dir")
+    dirs=("$dir")
+    if [ "${dir##*/}" = obj ]; then
+      # Written by "dotnet restore", so this is a project's own obj directory.
+      [ -f "$dir/project.assets.json" ] || continue
+      has_file "$project" '*.csproj' '*.fsproj' '*.vbproj' || continue
+      [ -d "$project/bin" ] && [ ! -L "$project/bin" ] && dirs+=("$project/bin")
+    else
+      # "artifacts" is a common name: it must sit next to a solution or shared
+      # build settings, be ignored by git, and contain files the SDK generates.
+      has_file "$project" '*.sln' '*.slnx' '*.csproj' '*.fsproj' '*.vbproj' \
+        Directory.Build.props || continue
+      git -C "$project" check-ignore -q artifacts 2>/dev/null || continue
+      [ -n "$(find "$dir" \( -name '*.deps.json' -o -name project.assets.json \) \
+        -type f -print 2>/dev/null | head -1)" ] || continue
+    fi
+    offer_project "$project" 'dotnet|MSBuild|VBCSCompiler' \
+      "Delete this build output? The next build starts from scratch." "${dirs[@]}"
+  done < <(find "${ROOTS[@]}" \( -name node_modules -o -name .git \) -prune -o \
+    -type d \( -name obj -o -name artifacts \) -prune -print0 2>/dev/null)
+}
+
+do_wrangler() {
+  section "Wrangler local state"
+  [ ${#ROOTS[@]} -gt 0 ] || { note "nowhere to look"; return 0; }
+  local dir
+  while IFS= read -r -d '' dir; do
+    [ -d "$dir/state" ] || [ -d "$dir/tmp" ] || continue
+    # Unlike build output, this can hold data that exists nowhere else.
+    offer_project "$(dirname "$dir")" 'workerd' \
+      "Delete it, INCLUDING local dev data (D1, KV, R2, Durable Objects)? Deployed data is not touched." "$dir"
+  done < <(find "${ROOTS[@]}" \( -name node_modules -o -name .git \) -prune -o \
+    -type d -name .wrangler -prune -print0 2>/dev/null)
 }
 
 START_KB=$(free_kb)
